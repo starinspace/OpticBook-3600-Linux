@@ -136,3 +136,5 @@ To display all settings supported by the driver: `scanimage -A`. If the motor kn
 ```bash
 sudo bash install-plustek.sh --uninstall
 ```
+
+<span style="color:red">⚠️ Use at your own risk.</span>
