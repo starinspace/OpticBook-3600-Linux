@@ -5,14 +5,14 @@
 # motorn slår i. Misslyckas kalibreringen ("Document feeder jammed"): stäng av, dra ur
 # ström och USB, vänta och försök igen.
 #
-#   sudo bash installera-plustek.sh                  installera
-#   sudo bash installera-plustek.sh --avinstallera   återställ Ubuntus original
+#   sudo bash install-plustek.sh               install
+#   sudo bash install-plustek.sh --uninstall   restore Ubuntu's original driver
 set -euo pipefail
 
 say() { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
-die() { printf '\n\033[1;31mFEL: %s\033[0m\n' "$*" >&2; exit 1; }
+die() { printf '\n\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 
-[ "$(id -u)" -eq 0 ] || die "Kör med: sudo bash $0"
+[ "$(id -u)" -eq 0 ] || die "Run with: sudo bash $0"
 export DEBIAN_FRONTEND=noninteractive
 UDEV=/etc/udev/rules.d/61-plustek-3600.rules
 SRCLIST=/etc/apt/sources.list.d/zz-plustek-src.sources
@@ -22,33 +22,33 @@ genesys_lib() {
     readlink -f "/usr/lib/$ma/sane/libsane-genesys.so.1"
 }
 
-if [ "${1:-}" = "--avinstallera" ]; then
+if [ "${1:-}" = "--uninstall" ] || [ "${1:-}" = "--avinstallera" ]; then
     LIB=$(genesys_lib)
     if [ -f "$LIB.distrib" ]; then
         rm -f "$LIB"
         dpkg-divert --local --rename --remove "$LIB"
     fi
-    rm -f "$UDEV" /usr/local/bin/skanna /usr/local/bin/skannabok
-    say "Återställt."
+    rm -f "$UDEV" /usr/local/bin/{scanpage,scanbook,skanna,skannabok}
+    say "Restored."
     exit 0
 fi
 
 . /etc/os-release
 CODENAME=${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}
-[ -n "$CODENAME" ] || die "Kan inte avgöra Ubuntu-versionen."
+[ -n "$CODENAME" ] || die "Cannot determine the Ubuntu version."
 
-say "Installerar program"
+say "Installing packages"
 apt-get update
-apt-get install -y sane-utils simple-scan xsane imagemagick img2pdf usbutils \
+apt-get install -y sane-utils skanpage simple-scan xsane imagemagick img2pdf usbutils \
     dpkg-dev build-essential python3
 apt-get install -y libsane1 || apt-get install -y libsane
 
-lsusb -d 07b3:0900 >/dev/null || die "Hittar ingen skanner med ID 07b3:0900. Anslut och slå på den, kör sedan igen."
+lsusb -d 07b3:0900 >/dev/null || die "No scanner with ID 07b3:0900 found. Connect it, switch it on and run again."
 
 PKG=libsane1
 dpkg-query -W "$PKG" >/dev/null 2>&1 || PKG=libsane
 VER=$(dpkg-query -W -f='${source:Version}\n' "$PKG" | head -n1)
-say "Bygger rättad genesys-drivrutin från sane-backends $VER"
+say "Building patched genesys driver from sane-backends $VER"
 
 WORK=$(mktemp -d /var/tmp/plustek.XXXXXX)
 chmod 755 "$WORK"
@@ -170,11 +170,31 @@ patch("backend/genesys/gl841.cpp",
     dev->interface->write_registers(local_reg);\1""",
       "lampans uppvärmning")
 
-# Efter ett avbrutet försök läser skannern svart: återställ chippet vid varje start.
-patch("backend/genesys/gl841.cpp",
-      r"if \(cold\) \{(\s*dev->interface->write_register\(0x0e, 0x01\);)",
-      r"if (cold || dev->model->sensor_id == SensorId::CCD_PLUSTEK_OPTICPRO_3600) {\1",
-      "återställning vid start")
+# Grovkalibreringen läser rad 1 i en bild med bara en rad (utanför minnet).
+# Det gav krasch (SIGSEGV) eller skräpvärden som "Extremely low Brightness".
+patch("backend/genesys/image.cpp",
+      r"(Image::get_raw_channel\s*\([^)]*\)\s*const\s*\{)",
+      r"""\1
+    if (get_height() > 0 && y >= get_height()) {
+        y = get_height() - 1;
+    }""",
+      "läsningen utanför kalibreringsbilden")
+
+# 400 och 1200 dpi ger ihopvikta bilder: ta bort dem ur drivrutinens lista.
+p = pathlib.Path("backend/genesys/tables_model.cpp")
+s = p.read_text(errors="surrogateescape")
+start = s.find('"plustek-opticbook-3600"')
+end = s.find("s_usb_devices", start)
+if start < 0 or end < 0:
+    sys.exit("Hittar inte modelltabellen; inget har installerats.")
+block, n = re.subn(r"(model\.resolutions\s*=\s*\{.*?\}\s*;)",
+                   lambda m: re.sub(r"(?<![/\d])(400|1200),\s*", "", m.group(1)),
+                   s[start:end], count=1, flags=re.S)
+if n != 1:
+    sys.exit("Kunde inte ändra upplösningarna; inget har installerats.")
+p.write_text(s[:start] + block + s[end:], errors="surrogateescape")
+print("Tog bort 400 och 1200 dpi")
+
 PY
 
 autoreconf -fi
@@ -184,15 +204,15 @@ MA=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
 make -j"$(nproc)"
 
 NEW=$(find backend/.libs -maxdepth 1 -type f -name 'libsane-genesys.so.1*' | head -n1)
-[ -n "$NEW" ] || die "Bygget gav ingen drivrutin."
+[ -n "$NEW" ] || die "The build produced no driver."
 
-say "Installerar drivrutinen (originalet sparas som .distrib)"
+say "Installing the driver (the original is kept as .distrib)"
 LIB=$(genesys_lib)
-[ -n "$LIB" ] || die "Hittar inte Ubuntus genesys-drivrutin."
+[ -n "$LIB" ] || die "Cannot find Ubuntu's genesys driver."
 dpkg-divert --local --rename --divert "$LIB.distrib" --add "$LIB"
 install -m 644 "$NEW" "$LIB"
 
-say "Behörigheter"
+say "Setting permissions"
 cat > "$UDEV" <<'EOF'
 ACTION!="remove", SUBSYSTEM=="usb", ATTR{idVendor}=="07b3", ATTR{idProduct}=="0900", GROUP="scanner", MODE="0664", TAG+="uaccess", ENV{libsane_matched}="yes"
 EOF
@@ -203,28 +223,28 @@ udevadm trigger --subsystem-match=usb
 
 grep -qx 'genesys' /etc/sane.d/dll.conf || echo genesys >> /etc/sane.d/dll.conf
 
-say "Skapar kommandot 'skanna'"
-cat > /usr/local/bin/skanna <<'EOF'
+say "Creating the commands scanpage and scanbook"
+cat > /usr/local/bin/scanpage <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 usage() {
-    echo "Användning: skanna [farg|gra|svartvit] [75|100|150|200|300|600|1200] [fil.png|.jpg|.tif|.pdf] [a4|a5|a6|BREDDxHÖJD i mm] [vanster|mitten|hoger|X,Y i mm]"
-    echo "            skanna kalibrera   (glömmer sparad kalibrering)"
+    echo "Usage: scanpage [color|gray|bw] [75|100|150|200|300|400|600|1200] [file.png|.jpg|.tif|.pdf] [a4|a5|a6|WIDTHxHEIGHT in mm] [left|center|right|X,Y in mm]"
+    echo "       scanpage calibrate   (sets the saved calibration aside)"
     exit 1
 }
-if [ "${1:-}" = "kalibrera" ]; then
+if [ "${1:-}" = "calibrate" ] || [ "${1:-}" = "kalibrera" ]; then
     for f in "$HOME"/.sane/*3600*.cal; do
         [ -f "$f" ] && mv "$f" "$f.bak"
     done
-    echo "Kalibreringen undanlagd (.cal.bak). Nästa skanning kalibrerar om."
+    echo "Calibration set aside (.cal.bak). The next scan will recalibrate."
     exit 0
 fi
-MODE=${1:-farg}
+MODE=${1:-color}
 DPI=${2:-300}
-OUT=${3:-skanning-$(date +%Y%m%d-%H%M%S).png}
+OUT=${3:-scan-$(date +%Y%m%d-%H%M%S).png}
 case $MODE in
-    farg|färg) SMODE=Color ;;
-    gra|grå|svartvit) SMODE=Gray ;;
+    color|farg|färg) SMODE=Color ;;
+    gray|grey|bw|gra|grå|svartvit) SMODE=Gray ;;
     *) usage ;;
 esac
 AREA=()
@@ -238,31 +258,39 @@ case ${4:-} in
 esac
 # Placering i sidled räknas på glasets bredd, cirka 216 mm.
 if [ -n "${5:-}" ]; then
-    [ "${#AREA[@]}" -gt 0 ] || { echo "Ange även en storlek, t.ex. a5."; exit 1; }
+    [ "${#AREA[@]}" -gt 0 ] || { echo "Also give a size, e.g. a5."; exit 1; }
     W=${AREA[1]}
     case $5 in
-        vanster|vänster) AREA+=(-l 0) ;;
-        mitten) AREA+=(-l $(( W < 216 ? (216 - W) / 2 : 0 ))) ;;
-        hoger|höger) AREA+=(-l $(( W < 216 ? 216 - W : 0 ))) ;;
+        left|vanster|vänster) AREA+=(-l 0) ;;
+        center|mitten) AREA+=(-l $(( W < 216 ? (216 - W) / 2 : 0 ))) ;;
+        right|hoger|höger) AREA+=(-l $(( W < 216 ? 216 - W : 0 ))) ;;
         *) [[ $5 =~ ^([0-9]+),([0-9]+)$ ]] || usage
            AREA+=(-l "${BASH_REMATCH[1]}" -t "${BASH_REMATCH[2]}") ;;
     esac
 fi
-case $DPI in 75|100|150|200|300|600|1200) ;; *) usage ;; esac
+case $DPI in 75|100|150|200|300|400|600|1200) ;; *) usage ;; esac
 case $OUT in *.png|*.jpg|*.jpeg|*.tif|*.tiff|*.pdf) ;; *) usage ;; esac
 
 DEV=$(scanimage -f '%d%n' | grep '^genesys:' | head -n1 || true)
-[ -n "$DEV" ] || { echo "Hittar ingen skanner. Kontrollera kabel och ström."; exit 1; }
+[ -n "$DEV" ] || { echo "No scanner found. Check the cable and power."; exit 1; }
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-echo "Skannar ($MODE, $DPI dpi)..."
-scanimage -d "$DEV" --mode "$SMODE" --resolution "$DPI" --expiration-time=-1 "${AREA[@]}" --format=tiff --progress > "$TMP/s.tif"
+echo "Scanning ($MODE, $DPI dpi)..."
+# 400 och 1200 skapas från en 600-skanning.
+SDPI=$DPI
+case $DPI in 400|1200) SDPI=600 ;; esac
+scanimage -d "$DEV" --mode "$SMODE" --resolution "$SDPI" --expiration-time=-1 "${AREA[@]}" --format=tiff --progress > "$TMP/s.tif"
+if [ "$SDPI" != "$DPI" ]; then
+    case $DPI in 400) SKALA=66.6667% ;; *) SKALA=200% ;; esac
+    convert "$TMP/s.tif" -resize "$SKALA" "$TMP/r.tif"
+    mv "$TMP/r.tif" "$TMP/s.tif"
+fi
 
 EXTRA=()
-[ "$MODE" = svartvit ] && EXTRA=(-threshold 50% -type bilevel)
+[[ $MODE == bw || $MODE == svartvit ]] && EXTRA=(-threshold 50% -type bilevel)
 if [[ $OUT == *.pdf ]]; then
-    if [ "$MODE" = svartvit ]; then
+    if [[ $MODE == bw || $MODE == svartvit ]]; then
         convert "$TMP/s.tif" "${EXTRA[@]}" -units PixelsPerInch -density "$DPI" -compress Group4 "$TMP/p.tif"
     else
         convert "$TMP/s.tif" -units PixelsPerInch -density "$DPI" -depth 8 -compress lzw "$TMP/p.tif"
@@ -271,32 +299,38 @@ if [[ $OUT == *.pdf ]]; then
 else
     convert "$TMP/s.tif" "${EXTRA[@]}" -units PixelsPerInch -density "$DPI" "$OUT"
 fi
-echo "Sparad: $OUT"
+echo "Saved: $OUT"
 EOF
-chmod 755 /usr/local/bin/skanna
-cat > /usr/local/bin/skannabok <<'EOF'
+chmod 755 /usr/local/bin/scanpage
+ln -sf scanpage /usr/local/bin/skanna
+cat > /usr/local/bin/scanbook <<'EOF'
 #!/usr/bin/env bash
-# skannabok [dpi] [sekunders paus] [a4|a5|a6|BREDDxHÖJD] [vanster|mitten|hoger|X,Y]
+# scanbook [dpi] [pause in seconds] [a4|a5|a6|WIDTHxHEIGHT] [left|center|right|X,Y]
 DPI=${1:-300}
 PAUS=${2:-5}
 YTA=${3:-}
 PLATS=${4:-}
-DIR=$HOME/bok-$(date +%Y%m%d-%H%M%S)
+DIR=$HOME/book-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$DIR" && cd "$DIR" || exit 1
 N=1
-while skanna farg "$DPI" "$(printf 'sida_%03d.jpg' "$N")" "$YTA" "$PLATS"; do
-    echo "Vänd blad. Skriv q + Enter för att avsluta."
+while scanpage color "$DPI" "$(printf 'page_%03d.jpg' "$N")" "$YTA" "$PLATS"; do
+    echo "Turn the page. Type q + Enter to finish."
     if read -r -t "$PAUS" SVAR && [ "$SVAR" = q ]; then break; fi
     N=$((N+1))
 done
-ls sida_*.jpg >/dev/null 2>&1 && img2pdf sida_*.jpg -o bok.pdf && echo "Klar: $DIR/bok.pdf"
+ls page_*.jpg >/dev/null 2>&1 && img2pdf page_*.jpg -o book.pdf && echo "Done: $DIR/book.pdf"
 EOF
-chmod 755 /usr/local/bin/skannabok
+chmod 755 /usr/local/bin/scanbook
+ln -sf scanbook /usr/local/bin/skannabok
+# Gammal kalibrering kan bygga på skräpvärden: lägg undan den.
+for f in "$USER_HOME"/.sane/*3600*.cal; do
+    [ -f "$f" ] && mv -f "$f" "$f.bak"
+done
 
-say "Kontrollerar"
+say "Checking"
 FOUND=$(scanimage -f '%d%n' | grep '^genesys:' | head -n1 || true)
-[ -n "$FOUND" ] || die "Drivrutinen installerad men skannern syns inte. Dra ur USB-kabeln, sätt i igen och kör 'scanimage -L'."
-echo "Hittad: $FOUND"
+[ -n "$FOUND" ] || die "Driver installed but the scanner is not visible. Replug the USB cable and run 'scanimage -L'."
+echo "Found: $FOUND"
 scanimage -d "$FOUND" -A | grep -E -- '--(mode|resolution|depth)' || true
 
-say "Klart! Starta om datorn (eller logga ut och in), prova sedan:  skanna farg 300 test.png"
+say "Done! Restart the computer (or log out and in), then try:  scanpage color 300 test.png"
