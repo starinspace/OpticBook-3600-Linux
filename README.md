@@ -1,6 +1,7 @@
 # Plustek OpticBook 3600 on Ubuntu
 
 The installation script builds a patched version of SANE's `genesys` driver. Tested with a single scanner running Ubuntu 26.04. Use at your own risk.
+Please note that the scanner needs some time to warm up its lamp before scanning. If scanning does not start immediately, please wait while the lamp warms up. Scanning will begin automatically once it is ready.
 
 ## Installation
 
