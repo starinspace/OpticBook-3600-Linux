@@ -6,6 +6,16 @@ The installation script builds a patched version of SANE's `genesys` driver. Tes
 
 Connect and switch on the scanner, make sure you have an internet connection, and run the following command in the directory containing the script:
 
+## All resolution bellow was tested and working
+
+* 75 DPI
+* 150 DPI
+* 300 DPI
+* 600 DPI
+* 1200 DPI
+
+All works with xSane.
+
 ```bash
 sudo bash installera-plustek.sh
 ```
